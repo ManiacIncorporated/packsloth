@@ -1000,3 +1000,120 @@ def matmul_lora(X, W, W_quant, A, B, s, out = None):
         # out += (X @ A.to(dtype)) @ (s * B.to(dtype))
 
     return out.view(batch, seq_len, -1) if reshape else out
+
+
+def matmul_lora_batched(X, W, W_quant, A, B, s, out=None):
+    """
+    Batched LoRA matrix multiplication.
+    X: [batch_size, seq_len, d_model] or [num_adapters, batch_per_adapter, seq_len, d_model]
+    W: Base weight (shared)
+    A: [num_adapters, d_model, r]
+    B: [num_adapters, r, d_out]
+    s: [num_adapters]
+    """
+    dtype = X.dtype
+    
+    # Handle X shape
+    if X.dim() == 3:
+        # Single input tensor shared across adapters? Or just standard input?
+        # If X is [B, S, D], we assume it's shared or we need to broadcast/tile it?
+        # For PLoRA, usually we have different inputs for different adapters.
+        # So X should likely be [Num_Adapters, Batch_Per_Adapter*Seq_Len, D]
+        # But let's handle the case where it's passed as [Total_Batch, Seq, D]
+        pass
+    
+    # Base weight computation (shared)
+    # We assume W is shared across all adapters
+    if W.dtype == torch.float8_e4m3fn:
+        # FP8 not fully supported in this custom batch function yet, falling back to standard
+        # But we can just use the existing fp8_linear if X is flattened
+        # For now, let's assume X is already flattened or we flatten it for W
+        pass
+        
+    # For the LoRA part:
+    # We expect X to be split per adapter for the LoRA computation if they are different inputs.
+    # If X is [Num_Adapters, N, D], A is [Num_Adapters, D, R], B is [Num_Adapters, R, D_out]
+    # We can use torch.bmm
+    
+    # Let's assume the caller handles reshaping X to [Num_Adapters, N, D]
+    # A: [Num_Adapters, D, R] -> transpose to [Num_Adapters, R, D] for X @ A.T? 
+    # Wait, A is usually [D, R]. So X @ A is [N, D] @ [D, R] = [N, R].
+    # Batched: [Num_Adapters, N, D] @ [Num_Adapters, D, R] = [Num_Adapters, N, R]
+    
+    # A comes in as [Num_Adapters, D, R] (or transposed?)
+    # In get_lora_parameters, A is weight, so usually [R, D] or [D, R]?
+    # Standard LoRA: Linear(in, out) -> Weight is [out, in].
+    # A is [r, in], B is [out, r].
+    # So A.t() is [in, r].
+    # X @ A.t() -> [N, in] @ [in, r] = [N, r].
+    
+    # So input A here should be [Num_Adapters, R, In]
+    # Input B should be [Num_Adapters, Out, R]
+    
+    # We need to transpose them for bmm if we want X @ A.T
+    # X: [K, N, In]
+    # A: [K, R, In] -> A.transpose(1, 2) -> [K, In, R]
+    # X @ A.T -> [K, N, In] @ [K, In, R] -> [K, N, R]
+    
+    # Then result @ B.T
+    # B: [K, Out, R] -> B.transpose(1, 2) -> [K, R, Out]
+    # [K, N, R] @ [K, R, Out] -> [K, N, Out]
+    
+    # Scaling s: [K, 1, 1]
+    
+    # Implementation:
+    
+    # 1. Base layer forward
+    # We can reshape X to [-1, D] and do the standard GEMM with W
+    original_X_shape = X.shape
+    num_adapters = A.shape[0]
+    
+    # Reshape X for base layer
+    X_flat = X.view(-1, X.shape[-1])
+    
+    if W.dtype == torch.float8_e4m3fn:
+        out = fp8_linear(X_flat, W, W_quant)
+    else:
+        W_dequant = fast_dequantize(W.t(), W_quant, use_global_buffer=True)
+        out = torch_matmul(X_flat, W_dequant, out=out)
+        
+    if W_quant is not None and W.dtype != torch.float8_e4m3fn:
+        del W_dequant
+
+    # 2. LoRA forward (Batched)
+    # X is [Num_Adapters, Batch_Size*Seq_Len, D]
+    # We assume X is already shaped correctly by the caller for bmm
+    # If X was flattened for base layer, we view it back
+    
+    # Check dimensions
+    # A: [K, R, In]
+    # B: [K, Out, R]
+    
+    # We need A and B to be float for bmm usually, or match X dtype
+    A = A.to(dtype)
+    B = B.to(dtype)
+    
+    # X: [K, N, In]
+    # We assume X input to this function is [K, N, In]
+    
+    # X @ A.T
+    # A.transpose(1, 2) is [K, In, R]
+    XA = torch.bmm(X, A.transpose(1, 2)) # [K, N, R]
+    
+    # (X @ A.T) @ B.T
+    # B.transpose(1, 2) is [K, R, Out]
+    delta = torch.bmm(XA, B.transpose(1, 2)) # [K, N, Out]
+    
+    # Scale
+    # s is [K]
+    s = s.view(-1, 1, 1)
+    delta = delta * s
+    
+    # Add to out
+    # out is currently [-1, Out] (flattened)
+    # View out as [K, N, Out]
+    out = out.view(original_X_shape[0], original_X_shape[1], -1)
+    out += delta
+    
+    return out
+

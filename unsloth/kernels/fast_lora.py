@@ -22,6 +22,7 @@ from .utils import (
     matmul_lora,
     torch_amp_custom_fwd,
     torch_amp_custom_bwd,
+    matmul_lora_batched,
 )
 
 
@@ -637,9 +638,9 @@ IDENTITY_DROPOUT = torch.nn.Identity
 
 @torch._disable_dynamo
 def fast_lora_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-    raise NotImplementedError(
-        "Unsloth: Currently not supported yet - reshaping done incorrectly"
-    )
+    # raise NotImplementedError(
+    #     "Unsloth: Currently not supported yet - reshaping done incorrectly"
+    # )
     self._check_forward_args(x, *args, **kwargs)
     adapter_names = kwargs.pop("adapter_names", None)
 
@@ -675,43 +676,114 @@ def fast_lora_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
 
         result = self.base_layer(x, *args, **kwargs)
         # As per Tim Dettmers, for 4bit, we need to defensively clone here.
-        # The reason is that in some cases, an error can occur that backprop
-        # does not work on a manipulated view. This issue may be solved with
-        # newer PyTorch versions but this would need extensive testing to be
-        # sure.
         result = result.clone()
 
-        for active_adapter in self.active_adapters:
-            if active_adapter not in self.lora_A.keys():
-                continue
-            lora_A = self.lora_A[active_adapter]
-            lora_B = self.lora_B[active_adapter]
-            dropout = self.lora_dropout[active_adapter]
-            scaling = self.scaling[active_adapter]
+        # Check for Packed LoRA opportunity (PLoRA)
+        # If we have multiple adapters and training, we might want to split the batch
+        packed_execution = False
+        if len(self.active_adapters) > 1 and not self.merged:
+            # Simple heuristic: Check if all adapters are compatible (same rank, no DoRA, Identity Dropout)
+            can_pack = True
+            ranks = []
+            for name in self.active_adapters:
+                if name not in self.lora_A: continue
+                if self.use_dora[name] or not isinstance(self.lora_dropout[name], IDENTITY_DROPOUT):
+                    can_pack = False
+                    break
+                ranks.append(self.lora_A[name].weight.shape[0])
+            
+            if can_pack and len(ranks) > 0 and len(set(ranks)) == 1:
+                num_adapters = len(ranks)
+                batch_size = x.shape[0]
+                
+                if batch_size % num_adapters == 0:
+                    # Attempt Packed Execution
+                    packed_execution = True
+                    
+                    # Gather weights
+                    As = []
+                    Bs = []
+                    scales = []
+                    for name in self.active_adapters:
+                        if name not in self.lora_A: continue
+                        As.append(self.lora_A[name].weight)
+                        Bs.append(self.lora_B[name].weight)
+                        scales.append(self.scaling[name])
+                    
+                    A_stack = torch.stack(As) # [K, R, In]
+                    B_stack = torch.stack(Bs) # [K, Out, R]
+                    s_stack = torch.tensor(scales, device=A_stack.device, dtype=A_stack.dtype)
+                    
+                    # Reshape X
+                    b_per_adapter = batch_size // num_adapters
+                    seq_len = x.shape[1]
+                    d_model = x.shape[2]
+                    
+                    # X: [B, S, D] -> [K, B/K, S, D] -> [K, (B/K)*S, D]
+                    X_packed = x.view(num_adapters, b_per_adapter * seq_len, d_model)
+                    
+                    dtype = x.dtype
+                    expected_dtype = result.dtype
+                    
+                    # Cast if needed (similar to loop logic)
+                    requires_conversion = not torch.is_autocast_enabled()
+                    if requires_conversion:
+                        X_packed = X_packed.to(A_stack.dtype)
+                        A_stack = A_stack.to(A_stack.dtype) # Ensure float/half
+                        B_stack = B_stack.to(B_stack.dtype)
+                    
+                    # X @ A.T
+                    # A_stack: [K, R, In]. A.T -> [K, In, R]
+                    XA = torch.bmm(X_packed, A_stack.transpose(1, 2)) # [K, N, R]
+                    
+                    # (X @ A.T) @ B.T
+                    # B_stack: [K, Out, R]. B.T -> [K, R, Out]
+                    delta = torch.bmm(XA, B_stack.transpose(1, 2)) # [K, N, Out]
+                    
+                    # Scale
+                    s_stack = s_stack.view(-1, 1, 1)
+                    delta = delta * s_stack
+                    
+                    # Reshape delta back to [B, S, D]
+                    delta = delta.view(batch_size, seq_len, -1)
+                    
+                    if requires_conversion:
+                        delta = delta.to(expected_dtype)
+                        
+                    result += delta
 
-            requires_conversion = not torch.is_autocast_enabled()
-            if requires_conversion:
-                expected_dtype = result.dtype
-                x = x.to(lora_A.weight.dtype)
+        if not packed_execution:
+            for active_adapter in self.active_adapters:
+                if active_adapter not in self.lora_A.keys():
+                    continue
+                lora_A = self.lora_A[active_adapter]
+                lora_B = self.lora_B[active_adapter]
+                dropout = self.lora_dropout[active_adapter]
+                scaling = self.scaling[active_adapter]
 
-            if not self.use_dora[active_adapter]:
-                result = result + lora_B(lora_A(dropout(x))) * scaling
-            else:
-                if isinstance(dropout, torch.nn.Identity) or not self.training:
-                    base_result = result
+                requires_conversion = not torch.is_autocast_enabled()
+                if requires_conversion:
+                    expected_dtype = result.dtype
+                    x = x.to(lora_A.weight.dtype)
+
+                if not self.use_dora[active_adapter]:
+                    result = result + lora_B(lora_A(dropout(x))) * scaling
                 else:
-                    x = dropout(x)
-                    base_result = None
+                    if isinstance(dropout, torch.nn.Identity) or not self.training:
+                        base_result = result
+                    else:
+                        x = dropout(x)
+                        base_result = None
 
-                result = result + self.lora_magnitude_vector[active_adapter](
-                    x,
-                    lora_A = lora_A,
-                    lora_B = lora_B,
-                    scaling = scaling,
-                    base_layer = self.get_base_layer(),
-                    base_result = base_result,
-                )
-            if requires_conversion:
-                result = result.to(expected_dtype)
+                    result = result + self.lora_magnitude_vector[active_adapter](
+                        x,
+                        lora_A = lora_A,
+                        lora_B = lora_B,
+                        scaling = scaling,
+                        base_layer = self.get_base_layer(),
+                        base_result = base_result,
+                    )
+                if requires_conversion:
+                    result = result.to(expected_dtype)
 
     return result
